@@ -30,6 +30,28 @@ namespace SplenSoft.Unity
         private string _lastError;
         private List<string> _currentlyProcessingEndpoints = new();
 
+        /// <summary>
+        /// A request that keeps getting a 5xx response from the server is moved
+        /// to the failed folder after this many attempts so it can no longer
+        /// occupy a processing slot (it is tried again on the next app launch).
+        /// </summary>
+        [field: SerializeField]
+        private int MaxServerErrorAttempts { get; set; } = 10;
+
+        /// <summary>
+        /// Upper limit of the exponential backoff between retries of one request.
+        /// </summary>
+        [field: SerializeField]
+        private float MaxRetryBackoffSeconds { get; set; } = 600f;
+
+        private const string FailedFolderName = "_failed";
+
+        // In-memory only: a new app launch starts again with a clean slate
+        private readonly Dictionary<string, int> _failureCounts = new();
+        private readonly Dictionary<string, int> _serverErrorCounts = new();
+        private readonly Dictionary<string, DateTime> _retryNotBefore = new();
+        private bool _failedFolderRecovered;
+
         private string FolderPath => Path.Combine(
             Application.persistentDataPath,
             "WebApiService",
@@ -149,6 +171,8 @@ namespace SplenSoft.Unity
                     Directory.CreateDirectory(FolderPath);
                 }
 
+                RecoverFailedRequests();
+
                 // Get all files in folder
                 Log($"Checking for queued requests in {FolderPath}", LogLevel.Verbose);
                 var files = Directory.GetFiles(FolderPath);
@@ -172,7 +196,12 @@ namespace SplenSoft.Unity
                     {
                         string guid = parts[1];
                         
-                        if (!_busyGuids.Contains(guid))
+                        if (_retryNotBefore.TryGetValue(guid, out var notBefore) &&
+                            notBefore > DateTime.UtcNow)
+                        {
+                            Log($"Skipping request waiting to be retried: {file}", LogLevel.Verbose);
+                        }
+                        else if (!_busyGuids.Contains(guid))
                         {
                             var creationTime = File.GetCreationTime(file);
                             unhandledFiles.Add((file, creationTime, guid));
@@ -210,6 +239,56 @@ namespace SplenSoft.Unity
                 Debug.LogException(ex);
                 _onException?.Invoke(ex);
             }
+        }
+
+        /// <summary>
+        /// Once per app launch, give requests that were parked in the failed
+        /// folder another chance (for example after the server was fixed).
+        /// </summary>
+        private void RecoverFailedRequests()
+        {
+            if (_failedFolderRecovered)
+            {
+                return;
+            }
+
+            _failedFolderRecovered = true;
+            var failedFolder = Path.Combine(FolderPath, FailedFolderName);
+
+            if (!Directory.Exists(failedFolder))
+            {
+                return;
+            }
+
+            foreach (var file in Directory.GetFiles(failedFolder))
+            {
+                File.Move(file, Path.Combine(FolderPath, Path.GetFileName(file)));
+            }
+        }
+
+        /// <summary>
+        /// Delays the next attempt of a request: 2, 4, 8 ... seconds up to
+        /// <see cref="MaxRetryBackoffSeconds"/>, so a failing request does not
+        /// hit the server every second or hold a processing slot.
+        /// </summary>
+        private void ScheduleRetry(string guid)
+        {
+            _failureCounts.TryGetValue(guid, out var failures);
+            failures++;
+            _failureCounts[guid] = failures;
+
+            double seconds = Math.Min(
+                MaxRetryBackoffSeconds,
+                Math.Pow(2, Math.Min(failures, 20)));
+
+            _retryNotBefore[guid] = DateTime.UtcNow.AddSeconds(seconds);
+        }
+
+        private void ForgetRetryState(string guid)
+        {
+            _failureCounts.Remove(guid);
+            _serverErrorCounts.Remove(guid);
+            _retryNotBefore.Remove(guid);
         }
 
         private async void ProcessFile(string filePath, string guid)
@@ -262,12 +341,14 @@ namespace SplenSoft.Unity
                     if (isSuccess)
                     {
                         File.Delete(filePath);
+                        ForgetRetryState(guid);
                         Log($"Successfully processed queued request: {filePath}", LogLevel.Verbose);
                     }
                     else if (canNeverWork)
                     {
                         // If it can never work, delete the file to prevent retrying
                         File.Delete(filePath);
+                        ForgetRetryState(guid);
 
                         _lastError = $"Request to {request.Endpoint} failed with response code {response.responseCode}. The request will be discarded.";
 
@@ -276,13 +357,38 @@ namespace SplenSoft.Unity
                     }
                     else if (isServerError)
                     {
-                        _lastError = $"Request to {request.Endpoint} failed with response code {response.responseCode}. The request will be retried on the next attempt.";
+                        _serverErrorCounts.TryGetValue(guid, out var serverErrors);
+                        serverErrors++;
+                        _serverErrorCounts[guid] = serverErrors;
 
-                        Debug.LogWarning(
-                            $"Request to {request.Endpoint} failed with response code {response.responseCode}. The request will be retried on the next attempt.");
+                        if (serverErrors >= MaxServerErrorAttempts)
+                        {
+                            // Keep the data, but stop retrying it so it cannot
+                            // starve the queue. Retried on the next app launch.
+                            var failedFolder = Path.Combine(FolderPath, FailedFolderName);
+                            Directory.CreateDirectory(failedFolder);
+                            File.Move(filePath, Path.Combine(failedFolder, Path.GetFileName(filePath)));
+                            ForgetRetryState(guid);
+
+                            _lastError = $"Request to {request.Endpoint} failed with response code {response.responseCode} {serverErrors} times. The request was parked and will be retried on the next app launch.";
+
+                            Debug.LogWarning(_lastError);
+                        }
+                        else
+                        {
+                            ScheduleRetry(guid);
+
+                            _lastError = $"Request to {request.Endpoint} failed with response code {response.responseCode}. The request will be retried with a delay.";
+
+                            Debug.LogWarning(_lastError);
+                        }
                     }
-
-                    // Every other response code (like 0 for network error) will be retried on the next attempt
+                    else
+                    {
+                        // Every other response code (like 0 for network error) is retried with a delay,
+                        // but is never parked: the data is fine, the device is probably offline
+                        ScheduleRetry(guid);
+                    }
                     Log($"Finished processing queued request: {filePath}. Success: {isSuccess}, CanNeverWork: {canNeverWork}", LogLevel.Verbose);
                 }
                 finally
@@ -295,6 +401,7 @@ namespace SplenSoft.Unity
                 Debug.LogError($"Error processing network queue file {filePath}: {ex.Message}");
                 Debug.LogException(ex);
                 _onException?.Invoke(ex);
+                ScheduleRetry(guid);
             }
             finally
             {
